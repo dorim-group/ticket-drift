@@ -15,7 +15,6 @@ func baseEnv() map[string]string {
 		"CIRCLE_PROJECT_REPONAME": "shop",
 		"GITHUB_TOKEN":            "gh-secret",
 		"DISCORD_WEBHOOK_URL":     "https://discord.example/hook",
-		"CLICKUP_API_TOKEN":       "cu-secret",
 		"CLICKUP_TEAM_ID":         "42",
 	}
 }
@@ -64,12 +63,20 @@ func TestConfigFlagsOverrideEnv(t *testing.T) {
 	}
 }
 
-func TestConfigRequiresClickUpEvenInDryRun(t *testing.T) {
+// ClickUp is never called: the team only builds the ticket link.
+func TestConfigClickUpTeamOptional(t *testing.T) {
 	env := baseEnv()
+	cfg, err := parse(t, env, nil)
+	if err != nil || cfg.ClickUpTeamID != "42" {
+		t.Fatalf("team = %q, err = %v", cfg.ClickUpTeamID, err)
+	}
 	delete(env, "CLICKUP_TEAM_ID")
-	_, err := parse(t, env, nil, "-dry-run")
-	if err == nil || !strings.Contains(err.Error(), "CLICKUP_TEAM_ID") {
-		t.Fatalf("err = %v", err)
+	if cfg, err = parse(t, env, nil); err != nil || cfg.ClickUpTeamID != "" {
+		t.Fatalf("without the team: team = %q, err = %v", cfg.ClickUpTeamID, err)
+	}
+	env["CLICKUP_TEAM_ID"] = "team 42"
+	if _, err = parse(t, env, nil); err == nil || !strings.Contains(err.Error(), "CLICKUP_TEAM_ID") {
+		t.Fatalf("not digits: err = %v", err)
 	}
 }
 
@@ -254,7 +261,7 @@ func TestConfigHelp(t *testing.T) {
 			t.Errorf("usage lacks %s", want)
 		}
 	}
-	for _, k := range []string{"GITHUB_TOKEN", "DISCORD_WEBHOOK_URL", "CLICKUP_API_TOKEN"} {
+	for _, k := range []string{"GITHUB_TOKEN", "DISCORD_WEBHOOK_URL"} {
 		if env[k] == "" {
 			t.Fatalf("baseEnv has no %s, so the leak check would pass vacuously", k)
 		}
@@ -273,9 +280,9 @@ func TestConfigRejectsPositionalArgs(t *testing.T) {
 
 func TestConfigWhitespaceSecretIsMissing(t *testing.T) {
 	env := baseEnv()
-	env["CLICKUP_API_TOKEN"] = "  "
+	env["DISCORD_WEBHOOK_URL"] = "  "
 	_, err := parse(t, env, nil)
-	if err == nil || !strings.Contains(err.Error(), "CLICKUP_API_TOKEN") {
+	if err == nil || !strings.Contains(err.Error(), "DISCORD_WEBHOOK_URL") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -330,9 +337,6 @@ func TestConfigUsersList(t *testing.T) {
 		if want := map[string]string{"ann-gh": "111111111111111111", "carol": "333333333333333333"}; !reflect.DeepEqual(cfg.Users, want) {
 			t.Errorf("users = %v, want %v", cfg.Users, want)
 		}
-		if want := map[string]string{"ann@x.io": "111111111111111111", "bob@x.io": "222222222222222222"}; !reflect.DeepEqual(cfg.ClickUpUsers, want) {
-			t.Errorf("ClickUp users = %v, want %v", cfg.ClickUpUsers, want)
-		}
 	}
 }
 
@@ -347,9 +351,7 @@ func TestConfigUsersListErrors(t *testing.T) {
 		"bad id":            {`[{"name":"Bob","discord_id":"@bob","github_login":"b"}]`, []string{"entry 1 (Bob)", "@bob"}},
 		"missing id":        {`[{"name":"Bob","github_login":"b"}]`, []string{"entry 1 (Bob)", "15 to 21 digits"}},
 		"null entry":        {`[null]`, []string{"entry 1"}},
-		"nobody to match":   {`[{"name":"Bob",` + id + `,"github_login":" "}]`, []string{"entry 1 (Bob)", "clickup_email", "github_login"}},
 		"login used twice":  {`[{"name":"A",` + id + `,"github_login":"Bob"},{"name":"B",` + id + `,"github_login":"bob"}]`, []string{"entry 1 (A)", "entry 2 (B)", "github_login"}},
-		"email used twice":  {`[{"name":"A",` + id + `,"clickup_email":"b@x.io"},{"name":"B",` + id + `,"clickup_email":"B@x.io"}]`, []string{"entry 1 (A)", "entry 2 (B)", "clickup_email"}},
 		"data after list":   {`[{` + id + `,"github_login":"a"}] x`, []string{"TICKET_DRIFT_USERS"}},
 		"unterminated list": {`[{` + id, []string{"TICKET_DRIFT_USERS"}},
 	} {
@@ -381,8 +383,8 @@ func TestConfigUsersURL(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The URL wins over the inline list; the list itself is downloaded later.
-	if cfg.UsersURL != "https://bucket.example/people.json?sig=1" || len(cfg.Users) != 0 || cfg.Users == nil || cfg.ClickUpUsers == nil {
-		t.Errorf("UsersURL = %q, users = %v, ClickUp users = %v", cfg.UsersURL, cfg.Users, cfg.ClickUpUsers)
+	if cfg.UsersURL != "https://bucket.example/people.json?sig=1" || len(cfg.Users) != 0 || cfg.Users == nil {
+		t.Errorf("UsersURL = %q, users = %v", cfg.UsersURL, cfg.Users)
 	}
 
 	// A -users file wins over the URL.

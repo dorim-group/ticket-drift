@@ -9,7 +9,6 @@ import (
 	"os"
 	"runtime/debug"
 
-	"github.com/dorim-group/ticket-drift/internal/clickup"
 	"github.com/dorim-group/ticket-drift/internal/discord"
 	"github.com/dorim-group/ticket-drift/internal/github"
 )
@@ -101,7 +100,6 @@ func syncCommand(cfg config, out io.Writer) error {
 
 	rep, runErr := runSync(cfg,
 		github.RepoSource{C: gh, Owner: cfg.Owner, Repo: cfg.Repo},
-		clickup.New(cfg.ClickUpToken, cfg.ClickUpTeamID),
 		dc, out)
 	return withReport(cfg, rep, runErr)
 }

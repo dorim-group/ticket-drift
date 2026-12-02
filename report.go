@@ -59,15 +59,13 @@ type resetReport struct {
 }
 
 type groupReport struct {
-	Kind         string   `json:"kind"` // ticket, branch, commits
-	Key          string   `json:"key"`
-	Targets      []string `json:"targets"`
-	People       []string `json:"people"`    // PR and commit authors
-	Assignees    []string `json:"assignees"` // ClickUp names
-	ClickUpFound bool     `json:"clickup_found"`
-	ClickUpURL   string   `json:"clickup_url"`
-	Message      string   `json:"message"`
-	Posted       bool     `json:"posted"`
+	Kind       string   `json:"kind"` // ticket, branch, commits
+	Key        string   `json:"key"`
+	Targets    []string `json:"targets"`
+	People     []string `json:"people"`      // PR and commit authors
+	ClickUpURL string   `json:"clickup_url"` // built from the ticket ID; "" without CLICKUP_TEAM_ID
+	Message    string   `json:"message"`
+	Posted     bool     `json:"posted"`
 }
 
 // newReport is the report of a run that has not started: no targets, no groups.
@@ -124,7 +122,7 @@ func newGroupReport(g drift.Group) groupReport {
 		drift.KindCommits: "commits",
 	}[g.Kind]
 	people := append(append([]string{}, g.Logins...), g.Names...)
-	return groupReport{Kind: kind, Key: g.Key, Targets: append([]string{}, g.Targets()...), People: people, Assignees: []string{}}
+	return groupReport{Kind: kind, Key: g.Key, Targets: append([]string{}, g.Targets()...), People: people}
 }
 
 func writeReport(path string, r report) error {

@@ -17,7 +17,7 @@ func usersServer(t *testing.T, h http.HandlerFunc) *httptest.Server {
 }
 
 func load(srv *httptest.Server, rawURL string) (config, error) {
-	cfg := config{UsersURL: rawURL, Users: map[string]string{}, ClickUpUsers: map[string]string{}}
+	cfg := config{UsersURL: rawURL, Users: map[string]string{}}
 	err := loadUsersURL(&cfg, newUsersClient(srv.Client().Transport))
 	return cfg, err
 }
@@ -34,8 +34,8 @@ func TestUsersURLLoadsList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Users["ann-gh"] != "111111111111111111" || cfg.ClickUpUsers["ann@x.io"] != "111111111111111111" {
-		t.Errorf("users = %v, ClickUp users = %v", cfg.Users, cfg.ClickUpUsers)
+	if cfg.Users["ann-gh"] != "111111111111111111" {
+		t.Errorf("users = %v", cfg.Users)
 	}
 }
 

@@ -6,7 +6,6 @@ import (
 	"io"
 	"slices"
 
-	"github.com/dorim-group/ticket-drift/internal/clickup"
 	"github.com/dorim-group/ticket-drift/internal/drift"
 )
 
@@ -14,11 +13,6 @@ type repoAPI interface {
 	drift.Source
 	BranchSHA(branch string) (sha string, found bool, err error)
 	UpdateRef(branch, sha string) error
-}
-
-type ticketLookup interface {
-	Check() error
-	TaskByCustomID(id string) (clickup.Task, error)
 }
 
 type notifier interface {
@@ -42,7 +36,7 @@ var correctionReasons = map[string]string{
 
 // runSync performs every phase. The returned report is filled as far as the
 // run got, even when err != nil.
-func runSync(cfg config, gh repoAPI, cu ticketLookup, dc notifier, out io.Writer) (report, error) {
+func runSync(cfg config, gh repoAPI, dc notifier, out io.Writer) (report, error) {
 	rep := newReport(cfg)
 
 	// 1. Snapshot: everything after works on these pinned SHAs.
@@ -92,42 +86,17 @@ func runSync(cfg config, gh repoAPI, cu ticketLookup, dc notifier, out io.Writer
 		results = append(results, res)
 	}
 
-	// 3. Look every ticket up. ClickUp being unreachable stops the run before
-	// anything is posted or reset; a ticket it does not know is still reported.
+	// 3. Group what was found, one message per group.
 	groups := drift.Groups(results, cfg.Pattern)
 	inputs := make([]renderInput, len(groups))
 	for i, g := range groups {
 		rep.Groups = append(rep.Groups, newGroupReport(g))
+		if g.Kind == drift.KindTicket {
+			rep.Groups[i].ClickUpURL = clickUpURL(cfg.ClickUpTeamID, g.Key)
+		}
 		inputs[i] = renderInput{
 			Owner: cfg.Owner, Repo: cfg.Repo, Base: cfg.Base, Group: g,
-			Users: cfg.Users, ClickUpUsers: cfg.ClickUpUsers, WillReset: !cfg.NoReset,
-		}
-	}
-	// A lookup reads any 4xx as "no such ticket", so first prove the token and
-	// team are good; otherwise a bad token would announce every ticket missing.
-	if slices.ContainsFunc(groups, func(g drift.Group) bool { return g.Kind == drift.KindTicket }) {
-		if err := cu.Check(); err != nil {
-			return rep, fmt.Errorf("sync: %w", err)
-		}
-	}
-	for i, g := range groups {
-		if g.Kind != drift.KindTicket {
-			continue
-		}
-		task, err := cu.TaskByCustomID(g.Key)
-		switch {
-		case errors.Is(err, clickup.ErrNotFound):
-			inputs[i].TaskMissing = true
-		case err != nil:
-			return rep, fmt.Errorf("sync: look up %s: %w", g.Key, err)
-		default:
-			inputs[i].Task = &task
-			rep.Groups[i].ClickUpFound, rep.Groups[i].ClickUpURL = true, task.URL
-			for _, a := range task.Assignees {
-				if a.Name != "" {
-					rep.Groups[i].Assignees = append(rep.Groups[i].Assignees, a.Name)
-				}
-			}
+			ClickUpTeam: cfg.ClickUpTeamID, Users: cfg.Users, WillReset: !cfg.NoReset,
 		}
 	}
 

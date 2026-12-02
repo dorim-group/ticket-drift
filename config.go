@@ -27,12 +27,11 @@ type config struct {
 	DryRun      bool
 	NoReset     bool
 
-	GitHubToken                 string
-	AppID, AppInstallationID    string
-	AppKey                      []byte // PEM, already base64-decoded
-	DiscordWebhook              string
-	ClickUpToken, ClickUpTeamID string
-	ClickUpUsers                map[string]string // ClickUp email -> Discord user ID, keys lower-cased
+	GitHubToken              string
+	AppID, AppInstallationID string
+	AppKey                   []byte // PEM, already base64-decoded
+	DiscordWebhook           string
+	ClickUpTeamID            string // optional; links each ticket to ClickUp
 }
 
 // helpError is returned when -h is given; Usage is the text to print.
@@ -117,15 +116,10 @@ func parseConfig(args []string, getenv func(string) string, readFile func(string
 		return config{}, err
 	}
 
-	cfg.ClickUpToken = getenv("CLICKUP_API_TOKEN")
+	// Only the ticket link needs the team; ClickUp itself is never called.
 	cfg.ClickUpTeamID = getenv("CLICKUP_TEAM_ID")
-	for _, v := range []struct{ name, val string }{
-		{"CLICKUP_API_TOKEN", cfg.ClickUpToken},
-		{"CLICKUP_TEAM_ID", cfg.ClickUpTeamID},
-	} {
-		if v.val == "" {
-			return config{}, fmt.Errorf("config: %s is required", v.name)
-		}
+	if cfg.ClickUpTeamID != "" && !digitsRe.MatchString(cfg.ClickUpTeamID) {
+		return config{}, fmt.Errorf("config: CLICKUP_TEAM_ID is %q, want digits", cfg.ClickUpTeamID)
 	}
 
 	// DISCORD_WEBHOOK is the name the repos' CircleCI contexts already carry
@@ -147,10 +141,10 @@ func parseConfig(args []string, getenv func(string) string, readFile func(string
 			return config{}, errors.New("config: TICKET_DRIFT_USERS_URL must be an https:// URL")
 		}
 		cfg.UsersURL = raw
-		cfg.Users, cfg.ClickUpUsers = map[string]string{}, map[string]string{}
+		cfg.Users = map[string]string{}
 		return cfg, nil
 	}
-	cfg.Users, cfg.ClickUpUsers, err = loadUsers(usersFile, getenv, readFile)
+	cfg.Users, err = loadUsers(usersFile, getenv, readFile)
 	if err != nil {
 		return config{}, err
 	}
@@ -186,16 +180,15 @@ func githubAuth(cfg *config, getenv func(string) string) error {
 	return nil
 }
 
-// loadUsers reads the people list and returns Discord user IDs by GitHub login
-// and by ClickUp email, both lower-cased. The older object of login to ID is
-// still accepted; it names no ClickUp emails.
-func loadUsers(file string, getenv func(string) string, readFile func(string) ([]byte, error)) (byLogin, byEmail map[string]string, err error) {
+// loadUsers reads the people list and returns Discord user IDs by lower-cased
+// GitHub login.
+func loadUsers(file string, getenv func(string) string, readFile func(string) ([]byte, error)) (map[string]string, error) {
 	var raw []byte
 	source := "TICKET_DRIFT_USERS"
 	if file != "" {
 		b, err := readFile(file)
 		if err != nil {
-			return nil, nil, fmt.Errorf("config: read -users file: %w", err)
+			return nil, fmt.Errorf("config: read -users file: %w", err)
 		}
 		raw, source = b, "-users file"
 	} else {
@@ -206,71 +199,58 @@ func loadUsers(file string, getenv func(string) string, readFile func(string) ([
 
 // parseUsers reads a people list, or the older object of login to ID, taken
 // from source. Empty input is an empty list.
-func parseUsers(raw []byte, source string) (byLogin, byEmail map[string]string, err error) {
+func parseUsers(raw []byte, source string) (map[string]string, error) {
 	raw = bytes.TrimSpace(raw)
 	switch {
 	case len(raw) == 0:
-		return map[string]string{}, map[string]string{}, nil
+		return map[string]string{}, nil
 	case raw[0] == '[':
 		return parsePeople(raw, source)
 	}
-	byLogin, err = parseLoginMap(raw, source)
-	return byLogin, map[string]string{}, err
+	return parseLoginMap(raw, source)
 }
 
 type person struct {
 	Name         string `json:"name"` // for the reader and error messages only
 	DiscordID    string `json:"discord_id"`
-	ClickUpEmail string `json:"clickup_email"`
+	ClickUpEmail string `json:"clickup_email"` // no longer used; still accepted so older lists load
 	GitHubLogin  string `json:"github_login"`
 }
 
-func parsePeople(raw []byte, source string) (byLogin, byEmail map[string]string, err error) {
+// parsePeople maps each entry's GitHub login to its Discord ID. An entry
+// without a login can tag nobody and is left out.
+func parsePeople(raw []byte, source string) (map[string]string, error) {
 	var entries []json.RawMessage
 	if err := json.Unmarshal(raw, &entries); err != nil {
-		return nil, nil, fmt.Errorf("config: %s must be a JSON list of people: %w", source, err)
+		return nil, fmt.Errorf("config: %s must be a JSON list of people: %w", source, err)
 	}
-	byLogin, byEmail = map[string]string{}, map[string]string{}
-	owner := map[string]string{} // field and value -> the entry that uses it
+	byLogin := map[string]string{}
+	owner := map[string]string{} // login -> the entry that uses it
 	for i, e := range entries {
 		label := fmt.Sprintf("entry %d", i+1)
 		var p person
 		dec := json.NewDecoder(bytes.NewReader(e))
 		dec.DisallowUnknownFields() // a misspelled field would silently lose a mention
 		if err := dec.Decode(&p); err != nil {
-			return nil, nil, fmt.Errorf("config: %s: %s: %w", source, label, err)
+			return nil, fmt.Errorf("config: %s: %s: %w", source, label, err)
 		}
 		if p.Name != "" {
 			label += " (" + p.Name + ")"
 		}
 		if !snowflakeRe.MatchString(p.DiscordID) {
-			return nil, nil, fmt.Errorf("config: %s: %s: discord_id is %q, want 15 to 21 digits", source, label, p.DiscordID)
+			return nil, fmt.Errorf("config: %s: %s: discord_id is %q, want 15 to 21 digits", source, label, p.DiscordID)
 		}
-		used := false
-		for _, k := range []struct {
-			field, value string
-			ids          map[string]string
-		}{
-			{"github_login", p.GitHubLogin, byLogin},
-			{"clickup_email", p.ClickUpEmail, byEmail},
-		} {
-			v := strings.ToLower(strings.TrimSpace(k.value))
-			if v == "" {
-				continue
-			}
-			if prev, ok := owner[k.field+" "+v]; ok {
-				// The value is left out: an email has no place in a CI log.
-				return nil, nil, fmt.Errorf("config: %s: %s and %s have the same %s", source, prev, label, k.field)
-			}
-			owner[k.field+" "+v] = label
-			k.ids[v] = p.DiscordID
-			used = true
+		login := strings.ToLower(strings.TrimSpace(p.GitHubLogin))
+		if login == "" {
+			continue
 		}
-		if !used {
-			return nil, nil, fmt.Errorf("config: %s: %s needs a clickup_email or a github_login", source, label)
+		if prev, ok := owner[login]; ok {
+			return nil, fmt.Errorf("config: %s: %s and %s have the same github_login", source, prev, label)
 		}
+		owner[login] = label
+		byLogin[login] = p.DiscordID
 	}
-	return byLogin, byEmail, nil
+	return byLogin, nil
 }
 
 func parseLoginMap(raw []byte, source string) (map[string]string, error) {
@@ -303,6 +283,8 @@ func isHTTPSURL(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.Scheme == "https" && u.Host != ""
 }
+
+var digitsRe = regexp.MustCompile(`^\d+$`)
 
 // Discord refuses a whole message whose allowed_mentions holds a non-snowflake.
 var snowflakeRe = regexp.MustCompile(`^\d{15,21}$`)

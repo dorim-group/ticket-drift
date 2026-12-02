@@ -2,12 +2,13 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/dorim-group/ticket-drift/internal/clickup"
 	"github.com/dorim-group/ticket-drift/internal/drift"
 )
 
@@ -18,10 +19,8 @@ const maxMessageUnits = 1900
 const (
 	maxTitleRunes     = 200
 	maxKeyRunes       = 100
-	maxStatusRunes    = 100
-	maxURLRunes       = 300
 	maxCommitMsgRunes = 80
-	maxNameRunes      = 100 // repo, base and each target name in the reset line; an assignee
+	maxNameRunes      = 100 // repo, base and each target name in the reset line
 	maxResetTargets   = 5
 	shortSHALength    = 7
 	ghostMention      = "@ghost"
@@ -32,14 +31,12 @@ const (
 )
 
 type renderInput struct {
-	Owner, Repo  string
-	Base         string // "main"
-	Group        drift.Group
-	Task         *clickup.Task     // nil when there is no ticket or ClickUp has none
-	TaskMissing  bool              // a ticket ID that ClickUp does not know
-	Users        map[string]string // lower-cased GitHub login -> Discord user ID
-	ClickUpUsers map[string]string // lower-cased ClickUp email -> Discord user ID
-	WillReset    bool              // false in -no-reset mode
+	Owner, Repo string
+	Base        string // "main"
+	Group       drift.Group
+	ClickUpTeam string            // CLICKUP_TEAM_ID; "" leaves the ticket unlinked
+	Users       map[string]string // lower-cased GitHub login -> Discord user ID
+	WillReset   bool              // false in -no-reset mode
 }
 
 func renderGroup(in renderInput) (content string, mentionIDs []string) {
@@ -98,28 +95,13 @@ func headerLines(in renderInput) []string {
 	var out []string
 	switch g.Kind {
 	case drift.KindTicket:
-		switch {
-		case in.Task != nil:
-			out = append(out, fmt.Sprintf("### 🎫 %s · %s", g.Key, cutRunes(oneLine(in.Task.Name), maxTitleRunes, "…")))
-			status := ""
-			if st := cutRunes(oneLine(in.Task.Status), maxStatusRunes, "…"); st != "" {
-				status = "статус: **" + st + "**"
-			}
-			// A cut link is useless, so an overlong one is left out.
-			switch {
-			case utf8.RuneCountInString(in.Task.URL) <= maxURLRunes && in.Task.URL != "":
-				line := "📋 [Открыть в ClickUp](" + in.Task.URL + ")"
-				if status != "" {
-					line += " · " + status
-				}
-				out = append(out, line)
-			case status != "":
-				out = append(out, "📋 "+strings.Replace(status, "статус:", "статус в ClickUp:", 1))
-			}
-		case in.TaskMissing:
-			out = append(out, fmt.Sprintf("### ❓ %s не найден в ClickUp", g.Key))
-		default:
-			out = append(out, "### 🎫 "+g.Key)
+		head := "### 🎫 " + g.Key
+		if title := prTitle(g); title != "" {
+			head += " · " + cutRunes(title, maxTitleRunes, "…")
+		}
+		out = append(out, head)
+		if u := clickUpURL(in.ClickUpTeam, g.Key); u != "" {
+			out = append(out, "📋 [Открыть в ClickUp]("+u+")")
 		}
 	case drift.KindBranch:
 		out = append(out, fmt.Sprintf("### 🌿 Ветка без тикета · `%s`", g.Key))
@@ -127,6 +109,45 @@ func headerLines(in renderInput) []string {
 		out = append(out, "### 📝 Коммиты без PR · "+g.Key)
 	}
 	return append(out, resetLines(in)...)
+}
+
+// prTitle names the ticket by its first PR's title, without the ticket ID the
+// title usually starts with, as the heading already shows it.
+func prTitle(g drift.Group) string {
+	for _, it := range g.Items {
+		if it.PR == nil {
+			continue
+		}
+		t := strings.TrimSpace(oneLine(it.PR.Title))
+		t = cutTicketPrefix(t, g.Key) // a title that is only the ID says nothing
+		if t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// cutTicketPrefix cuts a leading "IT-1", "[IT-1]" or "IT-1:" off title. The ID
+// must end there: "IT-1" does not cut "IT-12".
+func cutTicketPrefix(title, key string) string {
+	t := strings.TrimLeft(title, "[( ")
+	if len(t) < len(key) || !strings.EqualFold(t[:len(key)], key) {
+		return title
+	}
+	rest := t[len(key):]
+	if r, _ := utf8.DecodeRuneInString(rest); rest != "" && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		return title
+	}
+	return strings.TrimLeft(rest, "])}:|/-–—·. ")
+}
+
+// clickUpURL links a ticket by its custom ID, which ClickUp resolves within
+// the team; with no team there is no link.
+func clickUpURL(team, key string) string {
+	if team == "" {
+		return ""
+	}
+	return "https://app.clickup.com/t/" + url.PathEscape(team) + "/" + url.PathEscape(key)
 }
 
 // resetLines says what happened to the targets, then what it means.
@@ -202,40 +223,14 @@ func itemLine(in renderInput, it drift.Item) string {
 // mention is one entry of the last line; id is set only for <@id> mentions.
 type mention struct{ text, id string }
 
-// mentionParts tags the ticket's ClickUp assignees. The authors are tagged when
-// none of them can be, so that somebody is always told.
+// mentionParts tags the authors of the PRs and commits, so that somebody is
+// always told.
 func mentionParts(in renderInput) []mention {
-	out, tagged := assigneeMentions(in)
-	if !tagged {
-		out = append(out, authorMentions(in)...)
-	}
+	out := authorMentions(in)
 	if len(out) == 0 {
 		out = []mention{{text: ghostMention}}
 	}
 	return out
-}
-
-func assigneeMentions(in renderInput) (out []mention, tagged bool) {
-	if in.Task == nil {
-		return nil, false
-	}
-	for _, a := range in.Task.Assignees {
-		id, ok := in.ClickUpUsers[strings.ToLower(strings.TrimSpace(a.Email))]
-		name := strings.TrimSpace(oneLine(a.Name))
-		var m mention
-		switch {
-		case ok:
-			m, tagged = mention{"<@" + id + ">", id}, true
-		case name != "":
-			m = mention{text: cutRunes(name, maxNameRunes, "…")}
-		default:
-			continue // only an email is left, which is not for the channel
-		}
-		if !slices.Contains(out, m) {
-			out = append(out, m)
-		}
-	}
-	return out, tagged
 }
 
 func authorMentions(in renderInput) []mention {

@@ -45,7 +45,7 @@ func loadUsersURL(cfg *config, client *http.Client) error {
 	if err != nil {
 		return err
 	}
-	cfg.Users, cfg.ClickUpUsers, err = parseUsers(raw, usersURLSource)
+	cfg.Users, err = parseUsers(raw, usersURLSource)
 	return err
 }
 

@@ -4,20 +4,19 @@ Resets `dev` and `stage` to `main` after every merge to `main`, so hotfixes
 that land on `main` alone stop turning every later merge into a conflict.
 Before it resets, it works out which work on those branches has not reached
 `main` and would be wiped, and posts one Discord message per ticket,
-tagging its ClickUp assignees. If anything before the reset fails — GitHub, ClickUp, a
-single Discord message — nothing is reset.
+tagging the authors of its pull requests and commits. If anything before the
+reset fails — GitHub or a single Discord message — nothing is reset.
 
-    snapshot ─ detect ─ look up ─ notify ─ reset ─ correct / summarise
-       │         │         │         │        │
-       │         │         │         │        └─ force-update dev, stage to the pinned main,
-       │         │         │         │           only if the branch did not gain new work
-       │         │         │         └─ one Discord message per ticket, mentioning its assignees
-       │         │         └─ ClickUp title, link, status and assignees, read-only
+    snapshot ─ detect ─ notify ─ reset ─ correct / summarise
+       │         │         │        │
+       │         │         │        └─ force-update dev, stage to the pinned main,
+       │         │         │           only if the branch did not gain new work
+       │         │         └─ one Discord message per ticket, mentioning its authors
        │         └─ PRs and commits on dev/stage whose code is not on main
        └─ pin the tips of main, dev and stage once
 
-A failure in any phase before the reset — reading GitHub, checking ClickUp,
-posting a message — stops the run with nothing reset. In the reset phase the
+A failure in any phase before the reset — reading GitHub or posting a
+message — stops the run with nothing reset. In the reset phase the
 targets are reset independently: a refused or aborted reset of `dev` does not
 stop `stage`, and the run then exits `1`.
 
@@ -30,7 +29,6 @@ stop `stage`, and the run then exits `1`.
     ./                  CLI wiring: flags, environment, phase orchestration, rendering
     internal/drift/     first-parent walk, classification, shipped rules, grouping
     internal/github/    GitHub client: App or token auth, refs, compare, pull requests
-    internal/clickup/   task lookup by custom ID
     internal/discord/   webhook client with rate-limit handling
 
 ## Use
@@ -62,7 +60,8 @@ one whose name carries a ticket ID — was merged into `main` later (the
 terminal output shows `matched_by=branch` for these), or an environment-suffixed sibling branch
 (`IT-1/x-dev` and `IT-1/x`) shipped and this one has no commits of its own.
 When a rule cannot be evaluated the work is reported: a false alarm beats a
-silent loss. ClickUp only describes what git found.
+silent loss. ClickUp is never called: only git decides, so another team's
+ticket is handled exactly like ours.
 
 Credentials come from the environment — never as flag defaults, which `-h`
 would print:
@@ -76,14 +75,14 @@ would print:
 | `DISCORD_WEBHOOK_URL` | channel webhook. Required unless `-dry-run`. If unset, `DISCORD_WEBHOOK` — the variable the repos' CircleCI contexts already carry for deploy notifications — is used |
 | `TICKET_DRIFT_USERS` | JSON list of people, see [below](#ticket_drift_users) |
 | `TICKET_DRIFT_USERS_URL` | `https://` link to the same list, downloaded when the run starts; overrides `TICKET_DRIFT_USERS`, see [below](#from-a-link) |
-| `CLICKUP_API_TOKEN`, `CLICKUP_TEAM_ID` | required in every mode, including `-dry-run`; the run refuses to start without them |
+| `CLICKUP_TEAM_ID` | optional, digits; links each ticket to `https://app.clickup.com/t/<team>/<ticket>`. Without it the ticket is named but not linked. Not a secret, and no ClickUp token is needed |
 
 ### Discord messages
 
 One message per ticket, in Russian, posted before anything is reset:
 
     ### 🎫 IT-10249 · Responsible managers
-    📋 Открыть в ClickUp · статус: **in stage**
+    📋 Открыть в ClickUp
     🔄 `service-contractors`: **dev** и **stage** выровнены до **main**
 
     🔀 Pull requests:
@@ -94,17 +93,11 @@ One message per ticket, in Russian, posted before anything is reset:
 
     ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 
-«Открыть в ClickUp» links to the task and PR numbers link to the pull requests.
+The title is the ticket's first pull request title. «Открыть в ClickUp» links
+to the task and PR numbers link to the pull requests.
 A branch without a ticket is headed 🌿, commits without a PR 📝, and after the
 resets a ✅ summary follows (⚠️ instead for a branch that could not be reset).
 Every message ends with the ▬▬▬ line, so consecutive ones stay apart.
-A ticket ClickUp does not know is still reported, headed «❓ IT-12345 не найден
-в ClickUp», with no ClickUp line.
-Whenever at least one ticket has to be looked up, the run first verifies the
-ClickUp token and team (`CLICKUP_TEAM_ID`); if that check fails, the run
-stops with nothing posted and nothing reset. Once it has passed, any 4xx ClickUp gives for one ticket ID
-(it answers an unknown ID with 404 or 401) is taken as "not found", so a typo
-in a branch name is announced instead of blocking the reset.
 Branches with no ticket ID and commits that came without a pull request get
 messages of their own. If nothing is lost, nothing is posted.
 
@@ -120,7 +113,6 @@ A JSON list with one entry per person:
       {
         "name": "Octo Cat",
         "discord_id": "111111111111111111",
-        "clickup_email": "octo@example.com",
         "github_login": "octocat"
       }
     ]
@@ -128,25 +120,18 @@ A JSON list with one entry per person:
 | field | |
 |---|---|
 | `discord_id` | required; 15 to 21 digits, quoted |
-| `clickup_email`, `github_login` | at least one; compared case-insensitively |
+| `github_login` | compared case-insensitively; an entry without it tags nobody and is skipped |
+| `clickup_email` | no longer used; still accepted so older lists load |
 | `name` | optional, for the reader and error messages |
 
-A ticket message mentions every ClickUp assignee of the ticket, matched by
-email. One who is not in the list is written by ClickUp name, without a ping.
-The authors of the pull requests are mentioned instead when the ticket has no
-assignee or ClickUp does not know it, and in addition to the names when no
-assignee is in the list. Branches without a ticket mention the pull request
-authors, commits without a pull request their authors; both are matched by
-GitHub login, and a login not in the list is written as plain `@login`.
-
-Emails are never posted or written to the report. Only people in the
+Every message mentions the authors of its pull requests and commits, matched
+by GitHub login; a login not in the list is written as plain `@login`. Only people in the
 list can be pinged, so a branch name or ticket title can never trigger
 `@everyone`. Keep the list in a shared CircleCI context so the repos need no
 per-repo file.
 
-An unknown field, a bad Discord ID, an entry with neither an email nor a
-login, or an email or login used by two entries stops the run at start-up with
-an error naming the entry.
+An unknown field, a bad Discord ID, or a login used by two entries stops the
+run at start-up with an error naming the entry.
 
 #### From a link
 
@@ -157,12 +142,11 @@ seconds, the file is empty or over 1 MiB, a redirect leaves `https`, or the
 list is invalid. The log names the link without its query string, user info
 or fragment.
 
-Anyone with the link can read the emails in it, so give the file an
+Anyone with the link can read the list, so give the file an
 unguessable name and keep the link as a secret in the CircleCI context. A
 signed S3 or R2 link expires within 7 days, which does not suit a CI job.
 
-The older form, `{"github-login": "discord-user-id"}`, is still accepted; with
-it no assignee can be matched. Versions before this list existed (v0.1.0)
+The older form, `{"github-login": "discord-user-id"}`, is still accepted. Versions before this list existed (v0.1.0)
 reject the list, so update the tool first.
 
 To get a Discord user ID: User Settings → Advanced → turn on **Developer
@@ -191,8 +175,8 @@ an unknown command. CI should read the report, not the exit code, for detail.
 requests with `matched_by` (`ancestor`, `head`, `branch`, `sibling`), lost
 pull requests, ignored back-merges, carriers descended into, unattributed
 commits and the reset outcome; and every group with its `people` (PR and
-commit authors), `assignees` (ClickUp names), message and whether it was
-posted. It is written on failure too, filled as far as the run got.
+commit authors), `clickup_url`, message and whether it was posted. It is
+written on failure too, filled as far as the run got.
 
 | reset outcome | meaning |
 |---|---|
@@ -219,7 +203,7 @@ CI only when you move the pin:
           - run:
               name: Reset dev and stage to main
               command: |
-                go install github.com/dorim-group/ticket-drift@v0.2.0
+                go install github.com/dorim-group/ticket-drift@v0.3.0
                 ticket-drift sync -out-json report.json
           - store_artifacts:
               path: report.json
@@ -229,7 +213,7 @@ CI only when you move the pin:
       ticket-drift:
         jobs:
           - ticket-drift:
-              context: ticket-drift   # TICKET_DRIFT_APP_*, DISCORD_WEBHOOK_URL, TICKET_DRIFT_USERS(_URL), CLICKUP_*
+              context: ticket-drift   # TICKET_DRIFT_APP_*, DISCORD_WEBHOOK_URL, TICKET_DRIFT_USERS(_URL), CLICKUP_TEAM_ID
               filters:
                 branches:
                   only: main
@@ -244,7 +228,7 @@ the App.
 
 ### Trying it locally
 
-    export GITHUB_TOKEN=… CLICKUP_API_TOKEN=… CLICKUP_TEAM_ID=…
+    export GITHUB_TOKEN=… CLICKUP_TEAM_ID=…
     ticket-drift sync -owner dorim-group -repo service-contractors -dry-run
 
 It prints what each target holds, every message it would post and the resets

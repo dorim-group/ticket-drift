@@ -8,7 +8,6 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/dorim-group/ticket-drift/internal/clickup"
 	"github.com/dorim-group/ticket-drift/internal/drift"
 )
 
@@ -32,7 +31,7 @@ func whoMany(s string) string { return "👤 Ответственные: " + s }
 
 func TestRenderTicketTwoTargets(t *testing.T) {
 	want := "### 🎫 IT-10249 · Responsible managers\n" +
-		"📋 [Открыть в ClickUp](https://app.clickup.com/t/86c0) · статус: **in stage**\n" +
+		"📋 [Открыть в ClickUp](https://app.clickup.com/t/9007011826/IT-10249)\n" +
 		"🔄 `service-contractors`: **dev** и **stage** выровнены до **main**\n\n" +
 		"🔀 Pull requests:\n" +
 		"• **dev** — [#1098](https://github.com/dorim-group/service-contractors/pull/1098) `IT-10249/responsible-managers-dev`\n" +
@@ -44,13 +43,13 @@ func TestRenderTicketTwoTargets(t *testing.T) {
 		Group: drift.Group{
 			Kind: drift.KindTicket, Key: "IT-10249", Logins: []string{"Bob"},
 			Items: []drift.Item{
-				{Target: "dev", PR: &drift.PullRequest{Number: 1098, URL: "https://github.com/dorim-group/service-contractors/pull/1098", HeadRef: "IT-10249/responsible-managers-dev"}},
-				{Target: "stage", PR: &drift.PullRequest{Number: 1062, URL: "https://github.com/dorim-group/service-contractors/pull/1062", HeadRef: "IT-10249/responsible-managers"}},
+				{Target: "dev", PR: &drift.PullRequest{Number: 1098, Title: "Responsible managers", URL: "https://github.com/dorim-group/service-contractors/pull/1098", HeadRef: "IT-10249/responsible-managers-dev"}},
+				{Target: "stage", PR: &drift.PullRequest{Number: 1062, Title: "IT-10249 stage", URL: "https://github.com/dorim-group/service-contractors/pull/1062", HeadRef: "IT-10249/responsible-managers"}},
 			},
 		},
-		Task:      &clickup.Task{Name: "Responsible managers", URL: "https://app.clickup.com/t/86c0", Status: "in stage"},
-		Users:     map[string]string{"bob": "111"},
-		WillReset: true,
+		ClickUpTeam: "9007011826",
+		Users:       map[string]string{"bob": "111"},
+		WillReset:   true,
 	}
 	got, ids := renderGroup(in)
 	if got != want {
@@ -68,7 +67,7 @@ func ticketGroup(logins ...string) drift.Group {
 
 func TestRenderTicketOneTarget(t *testing.T) {
 	in := baseInput(ticketGroup("bob"))
-	in.Task = &clickup.Task{Name: "N", URL: "u", Status: "s"}
+	in.ClickUpTeam = "1"
 	got, _ := renderGroup(in)
 	if l := lines(got)[2]; l != "🔄 `r`: **dev** выровнен до **main**" {
 		t.Errorf("line 3 = %q", l)
@@ -78,11 +77,10 @@ func TestRenderTicketOneTarget(t *testing.T) {
 	}
 }
 
-func TestRenderTicketMissingInClickUp(t *testing.T) {
-	in := baseInput(ticketGroup("bob"))
-	in.TaskMissing = true
-	l := lines(func() string { s, _ := renderGroup(in); return s }())
-	if l[0] != "### ❓ IT-5 не найден в ClickUp" || !strings.HasPrefix(l[1], "🔄 ") {
+// Without CLICKUP_TEAM_ID the ticket is named but not linked.
+func TestRenderTicketWithoutTeamHasNoLink(t *testing.T) {
+	l := lines(func() string { s, _ := renderGroup(baseInput(ticketGroup("bob"))); return s }())
+	if l[0] != "### 🎫 IT-5" || !strings.HasPrefix(l[1], "🔄 ") {
 		t.Errorf("lines = %q", l[:2])
 	}
 }
@@ -224,7 +222,7 @@ func TestRenderThreeTargetsJoin(t *testing.T) {
 
 func TestRenderLongTitleTruncated(t *testing.T) {
 	in := baseInput(ticketGroup("bob"))
-	in.Task = &clickup.Task{Name: strings.Repeat("ж", 500), URL: "u", Status: "s"}
+	in.Group.Items[0].PR.Title = strings.Repeat("ж", 500)
 	got, _ := renderGroup(in)
 	want := "### 🎫 IT-5 · " + strings.Repeat("ж", 200) + "…"
 	if l := lines(got)[0]; l != want {
@@ -303,30 +301,12 @@ func TestRenderManyMentionsFitsLimit(t *testing.T) {
 	}
 }
 
-func TestRenderLongStatusAndKeyCapped(t *testing.T) {
-	in := baseInput(ticketGroup("bob"))
-	in.Task = &clickup.Task{Name: "N", URL: "https://x/t/1", Status: strings.Repeat("с", 3000)}
-	got, _ := renderGroup(in)
-	if n := utf8.RuneCountInString(got); n > maxMessageUnits {
-		t.Errorf("%d runes", n)
-	}
-	if want := "📋 [Открыть в ClickUp](https://x/t/1) · статус: **" + strings.Repeat("с", 100) + "…**"; lines(got)[1] != want {
-		t.Errorf("line 2 = %q", lines(got)[1])
-	}
+func TestRenderLongKeyCapped(t *testing.T) {
 	g := drift.Group{Kind: drift.KindBranch, Key: strings.Repeat("k", 3000), Logins: []string{"bob"},
 		Items: []drift.Item{pr("dev", 1, "b")}}
-	got, _ = renderGroup(baseInput(g))
+	got, _ := renderGroup(baseInput(g))
 	if n := utf8.RuneCountInString(got); n > maxMessageUnits {
 		t.Errorf("%d runes", n)
-	}
-}
-
-func TestRenderOverlongURLOmitted(t *testing.T) {
-	in := baseInput(ticketGroup("bob"))
-	in.Task = &clickup.Task{Name: "N", URL: "https://x/" + strings.Repeat("u", 390), Status: "in stage"}
-	got, _ := renderGroup(in)
-	if l := lines(got)[1]; l != "📋 статус в ClickUp: **in stage**" {
-		t.Errorf("line 2 = %q", l)
 	}
 }
 
@@ -417,11 +397,11 @@ func TestRenderNameWithLineBreaks(t *testing.T) {
 // count would see as 200.
 func TestRenderAstralTitleFitsLimit(t *testing.T) {
 	in := baseInput(ticketGroup("bob"))
-	in.Task = &clickup.Task{Name: strings.Repeat("😀", 200), URL: "u", Status: "s"}
 	in.Group.Items = nil
 	for i := 0; i < 60; i++ {
 		in.Group.Items = append(in.Group.Items, pr("dev", 1000+i, "IT-5/"+strings.Repeat("long-branch-name", 3)))
 	}
+	in.Group.Items[0].PR.Title = strings.Repeat("😀", 200)
 	got, _ := renderGroup(in)
 	if n := discordUnits(got); n > maxMessageUnits {
 		t.Errorf("%d UTF-16 units, want at most %d", n, maxMessageUnits)
@@ -440,61 +420,6 @@ func TestRenderCommitMessageTrailingCR(t *testing.T) {
 	}
 }
 
-func TestRenderAssignees(t *testing.T) {
-	ann := clickup.Assignee{Name: "Ann Lee", Email: "Ann@x.io"}
-	bob := clickup.Assignee{Name: "Bob Ray", Email: "bob@x.io"}
-	ivan := clickup.Assignee{Name: "Ivan\nPetrov", Email: "ivan@x.io"}
-	for name, tc := range map[string]struct {
-		assignees []clickup.Assignee
-		logins    []string
-		want      string
-		ids       []string
-	}{
-		"all mapped":                 {[]clickup.Assignee{ann, bob}, []string{"opener"}, whoMany("<@111> <@222>"), []string{"111", "222"}},
-		"one mapped":                 {[]clickup.Assignee{ann, ivan}, []string{"opener"}, whoMany("<@111> Ivan Petrov"), []string{"111"}},
-		"none mapped":                {[]clickup.Assignee{ivan}, []string{"opener"}, whoMany("Ivan Petrov <@999>"), []string{"999"}},
-		"none mapped, opener absent": {[]clickup.Assignee{ivan}, nil, who("Ivan Petrov"), nil},
-		"no assignee":                {nil, []string{"opener"}, who("<@999>"), []string{"999"}},
-		"no assignee, no opener":     {nil, nil, who("@ghost"), nil},
-		"nameless and unmapped":      {[]clickup.Assignee{{Email: "new@x.io"}}, []string{"opener"}, who("<@999>"), []string{"999"}},
-		"no email":                   {[]clickup.Assignee{{Name: "Ann Lee"}}, []string{"opener"}, whoMany("Ann Lee <@999>"), []string{"999"}},
-		"email padded":               {[]clickup.Assignee{{Name: "Ann Lee", Email: " ann@x.io "}}, nil, who("<@111>"), []string{"111"}},
-		"long name":                  {[]clickup.Assignee{{Name: strings.Repeat("я", 500)}}, nil, who(strings.Repeat("я", 100) + "…"), nil},
-		"one opener, two logins":     {nil, []string{"opener", "opener2"}, who("<@999>"), []string{"999"}},
-		"same person twice":          {[]clickup.Assignee{ann, ann}, nil, who("<@111>"), []string{"111"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			in := baseInput(ticketGroup(tc.logins...))
-			in.Task = &clickup.Task{Name: "N", URL: "u", Status: "s", Assignees: tc.assignees}
-			in.Users = map[string]string{"opener": "999", "opener2": "999"}
-			in.ClickUpUsers = map[string]string{"ann@x.io": "111", "bob@x.io": "222"}
-			got, ids := renderGroup(in)
-			if m := mentionsLine(t, got); m != tc.want || !reflect.DeepEqual(ids, tc.ids) {
-				t.Errorf("mentions = %q ids = %v, want %q %v", m, ids, tc.want, tc.ids)
-			}
-			if strings.Contains(got, "x.io") {
-				t.Errorf("message shows an email: %q", got)
-			}
-		})
-	}
-}
-
-func TestRenderManyLongAssigneeNamesFitLimit(t *testing.T) {
-	in := baseInput(ticketGroup("opener"))
-	in.Task = &clickup.Task{Name: "N", URL: "u", Status: "s"}
-	for range 50 {
-		in.Task.Assignees = append(in.Task.Assignees, clickup.Assignee{Name: fmt.Sprintf("%02d", len(in.Task.Assignees)) + strings.Repeat("😀", 500)})
-	}
-	in.Users = map[string]string{"opener": "999"}
-	got, ids := renderGroup(in)
-	if !reflect.DeepEqual(ids, []string{"999"}) || !strings.Contains(got, " <@999> …") {
-		t.Errorf("the opener's ping was cut: ids = %v, content = %q", ids, got)
-	}
-	if n := discordUnits(got); n > maxMessageUnits {
-		t.Errorf("length = %d units, want at most %d", n, maxMessageUnits)
-	}
-}
-
 func TestRenderItemsHeaderMixed(t *testing.T) {
 	g := ticketGroup("bob")
 	g.Items = append(g.Items, drift.Item{Target: "stage", Commit: &drift.Commit{SHA: "abc1234def", Message: "IT-5 fix"}})
@@ -504,12 +429,44 @@ func TestRenderItemsHeaderMixed(t *testing.T) {
 	}
 }
 
-func TestRenderEmptyStatusAndMultilineTitle(t *testing.T) {
+func TestRenderTitleDropsTicketPrefix(t *testing.T) {
+	for title, want := range map[string]string{
+		"IT-5 Fix login":     "Fix login",
+		"[IT-5] Fix login":   "Fix login",
+		"it-5: Fix login":    "Fix login",
+		"IT-5 - Fix login":   "Fix login",
+		"IT-5 — Fix login":   "Fix login",
+		"IT-52 Fix login":    "IT-52 Fix login",
+		"Fix login for IT-5": "Fix login for IT-5",
+		"[IT-5]":             "",
+	} {
+		in := baseInput(ticketGroup("bob"))
+		in.Group.Items[0].PR.Title = title
+		got, _ := renderGroup(in)
+		head := "### 🎫 IT-5"
+		if want != "" {
+			head += " · " + want
+		}
+		if l := lines(got)[0]; l != head {
+			t.Errorf("title %q: heading = %q", title, l)
+		}
+	}
+}
+
+// The title is the first PR title that is not blank, on one line.
+func TestRenderTitleFromPR(t *testing.T) {
 	in := baseInput(ticketGroup("bob"))
-	in.Task = &clickup.Task{Name: "Fix\nlogin", URL: "https://x/t/1"}
+	in.ClickUpTeam = "42"
+	in.Group.Items = append([]drift.Item{{Target: "dev", Commit: &drift.Commit{SHA: "abc1234def", Message: "IT-5 wip"}}},
+		pr("dev", 1, "IT-5/x"), pr("stage", 2, "IT-5/x"))
+	in.Group.Items[2].PR.Title = "Fix\nlogin"
 	l := lines(func() string { s, _ := renderGroup(in); return s }())
-	if l[0] != "### 🎫 IT-5 · Fix login" || l[1] != "📋 [Открыть в ClickUp](https://x/t/1)" {
+	if l[0] != "### 🎫 IT-5 · Fix login" || l[1] != "📋 [Открыть в ClickUp](https://app.clickup.com/t/42/IT-5)" {
 		t.Errorf("lines = %q", l[:2])
+	}
+	in.Group.Items = in.Group.Items[:2] // no PR has a title
+	if l := lines(func() string { s, _ := renderGroup(in); return s }()); l[0] != "### 🎫 IT-5" {
+		t.Errorf("untitled = %q", l[0])
 	}
 }
 

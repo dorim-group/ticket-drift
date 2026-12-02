@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dorim-group/ticket-drift/internal/clickup"
 	"github.com/dorim-group/ticket-drift/internal/drift"
 )
 
@@ -121,7 +120,7 @@ func (g *fakeGH) lose(target string, prs ...lostPR) {
 			drift.Commit{SHA: merge, Parents: []string{prev, head}, Message: "merge " + p.headRef},
 			drift.Commit{SHA: head, Parents: []string{base}, Message: "work"})
 		g.prsByCommit[merge] = []drift.PullRequest{{
-			Number: p.number, URL: fmt.Sprintf("https://github.com/o/r/pull/%d", p.number),
+			Number: p.number, Title: "Fix " + p.headRef, URL: fmt.Sprintf("https://github.com/o/r/pull/%d", p.number),
 			HeadRef: p.headRef, HeadSHA: head, BaseRef: target, AuthorLogin: p.authorLogin,
 			Merged: true, MergeCommitSHA: merge,
 		}}
@@ -130,30 +129,6 @@ func (g *fakeGH) lose(target string, prs ...lostPR) {
 	}
 	g.branches[target] = prev
 	g.ahead[base+"..."+prev] = commits
-}
-
-type fakeCU struct {
-	tasks    map[string]clickup.Task
-	errs     map[string]error
-	calls    int
-	checkErr error
-	checks   int
-}
-
-func (c *fakeCU) Check() error {
-	c.checks++
-	return c.checkErr
-}
-
-func (c *fakeCU) TaskByCustomID(id string) (clickup.Task, error) {
-	c.calls++
-	if err := c.errs[id]; err != nil {
-		return clickup.Task{}, err
-	}
-	if t, ok := c.tasks[id]; ok {
-		return t, nil
-	}
-	return clickup.Task{}, clickup.ErrNotFound
 }
 
 type post struct {
@@ -181,7 +156,6 @@ func (d *fakeDC) Post(content string, ids []string) error {
 type syncEnv struct {
 	cfg    config
 	gh     *fakeGH
-	cu     *fakeCU
 	dc     *fakeDC
 	events *[]string
 	out    bytes.Buffer
@@ -197,20 +171,16 @@ func newSyncEnv(t *testing.T) *syncEnv {
 	return &syncEnv{
 		cfg: config{
 			Owner: "o", Repo: "r", Base: "main", Targets: []string{"dev", "stage"},
-			Pattern: re, Users: map[string]string{"ann": "111"},
+			Pattern: re, Users: map[string]string{"ann": "111"}, ClickUpTeamID: "9",
 		},
-		gh: newFakeGH(events),
-		cu: &fakeCU{tasks: map[string]clickup.Task{
-			"IT-1": {CustomID: "IT-1", Name: "Task one", URL: "https://app.clickup.com/t/1", Status: "in dev"},
-			"IT-2": {CustomID: "IT-2", Name: "Task two", URL: "https://app.clickup.com/t/2", Status: "in dev"},
-		}},
+		gh:     newFakeGH(events),
 		dc:     &fakeDC{events: events},
 		events: events,
 	}
 }
 
 func (e *syncEnv) run() (report, error) {
-	return runSync(e.cfg, e.gh, e.cu, e.dc, &e.out)
+	return runSync(e.cfg, e.gh, e.dc, &e.out)
 }
 
 func targetOf(t *testing.T, r report, name string) targetReport {
@@ -265,7 +235,7 @@ func TestSyncHappyPath(t *testing.T) {
 		t.Fatalf("posts = %d, want 2: %q", len(e.dc.posts), e.dc.posts)
 	}
 	first := e.dc.posts[0]
-	if !strings.HasPrefix(first.content, "### 🎫 IT-1 · Task one\n") {
+	if !strings.HasPrefix(first.content, "### 🎫 IT-1 · Fix IT-1/a\n") {
 		t.Errorf("first post = %q", first.content)
 	}
 	if !reflect.DeepEqual(first.ids, []string{"111"}) {
@@ -286,10 +256,7 @@ func TestSyncHappyPath(t *testing.T) {
 		t.Errorf("stage reset = %q, want not_needed", got)
 	}
 	postsBeforeUpdates(t, *e.events, 1)
-	if e.cu.checks != 1 {
-		t.Errorf("ClickUp checks = %d, want 1", e.cu.checks)
-	}
-	if !slices.Equal(*e.events, []string{"post ### 🎫 IT-1 · Task one", "update dev", "post " + summaryLine}) {
+	if !slices.Equal(*e.events, []string{"post ### 🎫 IT-1 · Fix IT-1/a", "update dev", "post " + summaryLine}) {
 		t.Errorf("events = %q", *e.events)
 	}
 
@@ -297,7 +264,8 @@ func TestSyncHappyPath(t *testing.T) {
 	if !dev.Exists || dev.SHA != "dev-merge-1" || dev.AheadBy != 2 || len(dev.Lost) != 1 || dev.Lost[0].Number != 1 {
 		t.Errorf("dev report = %+v", dev)
 	}
-	if r.BaseSHA != mainSHA || len(r.Groups) != 1 || !r.Groups[0].Posted || !r.Groups[0].ClickUpFound ||
+	if r.BaseSHA != mainSHA || len(r.Groups) != 1 || !r.Groups[0].Posted ||
+		r.Groups[0].ClickUpURL != "https://app.clickup.com/t/9/IT-1" ||
 		r.Groups[0].Kind != "ticket" || r.Groups[0].Key != "IT-1" ||
 		!reflect.DeepEqual(r.Groups[0].Targets, []string{"dev"}) || !reflect.DeepEqual(r.Groups[0].People, []string{"ann"}) {
 		t.Errorf("report = %+v", r)
@@ -314,8 +282,8 @@ func TestSyncNothingLostResetsSilently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
-	if len(e.dc.posts) != 0 || e.cu.calls != 0 || e.cu.checks != 0 {
-		t.Errorf("posts = %d, ClickUp calls = %d, checks = %d, want none", len(e.dc.posts), e.cu.calls, e.cu.checks)
+	if len(e.dc.posts) != 0 {
+		t.Errorf("posts = %d, want none", len(e.dc.posts))
 	}
 	if want := []string{"dev=" + mainSHA}; !reflect.DeepEqual(e.gh.updates, want) {
 		t.Errorf("updates = %v, want %v", e.gh.updates, want)
@@ -333,8 +301,8 @@ func TestSyncTargetMissingOrEqual(t *testing.T) {
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
-	if len(e.dc.posts) != 0 || e.cu.calls != 0 || len(e.gh.updates) != 0 {
-		t.Errorf("posts = %d, ClickUp calls = %d, updates = %v; want none", len(e.dc.posts), e.cu.calls, e.gh.updates)
+	if len(e.dc.posts) != 0 || len(e.gh.updates) != 0 {
+		t.Errorf("posts = %d, updates = %v; want none", len(e.dc.posts), e.gh.updates)
 	}
 	stage := targetOf(t, r, "stage")
 	if stage.Exists || stage.Reset.Outcome != "skipped" || stage.Reset.Reason != "branch does not exist" {
@@ -358,11 +326,8 @@ func TestSyncDryRunChangesNothing(t *testing.T) {
 	if len(e.dc.posts) != 0 || e.dc.attempts != 0 || len(e.gh.updates) != 0 {
 		t.Errorf("post attempts = %d, updates = %v; want none", e.dc.attempts, e.gh.updates)
 	}
-	if e.cu.calls != 1 {
-		t.Errorf("ClickUp calls = %d, want 1", e.cu.calls)
-	}
 	out := e.out.String()
-	for _, want := range []string{"### 🎫 IT-1 · Task one", "🔄 `r`: **dev** выровнен до **main**\n\n🔀 Pull requests:",
+	for _, want := range []string{"### 🎫 IT-1 · Fix IT-1/a\n📋 [Открыть в ClickUp](https://app.clickup.com/t/9/IT-1)\n🔄 `r`: **dev** выровнен до **main**\n\n🔀 Pull requests:",
 		"would reset dev dev-mer -> aaaaaaa"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
@@ -405,72 +370,22 @@ func TestSyncNoReset(t *testing.T) {
 	}
 }
 
-func TestSyncClickUpDownStopsEverything(t *testing.T) {
-	e := newSyncEnv(t)
-	e.cu.errs = map[string]error{"IT-1": errors.New("503")}
-	e.gh.lose("dev", lostPR{1, "IT-1/a", "ann"})
-	e.gh.branches["stage"] = mainSHA
-
-	if _, err := e.run(); err == nil {
-		t.Fatal("err = nil, want the ClickUp error")
-	}
-	if e.dc.attempts != 0 || len(e.gh.updates) != 0 {
-		t.Errorf("post attempts = %d, updates = %v; want none", e.dc.attempts, e.gh.updates)
-	}
-}
-
-func TestSyncClickUpCheckFailureStopsEverything(t *testing.T) {
-	e := newSyncEnv(t)
-	e.cu.checkErr = errors.New("clickup: check token: status 401")
-	e.gh.lose("dev", lostPR{1, "IT-1/a", "ann"})
-	e.gh.branches["stage"] = mainSHA
-
-	_, err := e.run()
-	if err == nil || !strings.Contains(err.Error(), "status 401") {
-		t.Fatalf("err = %v, want the ClickUp check error", err)
-	}
-	if e.dc.attempts != 0 || len(e.gh.updates) != 0 || e.cu.calls != 0 {
-		t.Errorf("post attempts = %d, updates = %v, lookups = %d; want none", e.dc.attempts, e.gh.updates, e.cu.calls)
-	}
-}
-
-// ClickUp is checked only when there is a ticket to look up.
-func TestSyncBranchWithoutTicketSkipsClickUp(t *testing.T) {
+// A branch without a ticket is reported with no ClickUp link.
+func TestSyncBranchWithoutTicket(t *testing.T) {
 	e := newSyncEnv(t)
 	e.gh.lose("dev", lostPR{1, "hotfix", "ann"})
-	e.gh.branches["stage"] = mainSHA
-
-	if _, err := e.run(); err != nil {
-		t.Fatalf("err = %v", err)
-	}
-	if e.cu.checks != 0 || e.cu.calls != 0 {
-		t.Errorf("checks = %d, lookups = %d; want 0 and 0", e.cu.checks, e.cu.calls)
-	}
-	if postsContaining(e.dc, "hotfix") != 1 {
-		t.Errorf("posts = %q, want one for hotfix", e.dc.posts)
-	}
-}
-
-func TestSyncClickUpNotFoundStillPosts(t *testing.T) {
-	e := newSyncEnv(t)
-	delete(e.cu.tasks, "IT-1")
-	e.gh.lose("dev", lostPR{1, "IT-1/a", "ann"})
 	e.gh.branches["stage"] = mainSHA
 
 	r, err := e.run()
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
-	if postsContaining(e.dc, "IT-1 не найден в ClickUp") != 1 {
-		t.Errorf("posts = %q, want one with the not-found line", e.dc.posts)
+	if r.Groups[0].ClickUpURL != "" || postsContaining(e.dc, "ClickUp") != 0 {
+		t.Errorf("group = %+v, posts = %q", r.Groups[0], e.dc.posts)
 	}
-	if want := []string{"dev=" + mainSHA}; !reflect.DeepEqual(e.gh.updates, want) {
-		t.Errorf("updates = %v, want %v", e.gh.updates, want)
+	if postsContaining(e.dc, "hotfix") != 1 {
+		t.Errorf("posts = %q, want one for hotfix", e.dc.posts)
 	}
-	if r.Groups[0].ClickUpFound || r.Groups[0].ClickUpURL != "" {
-		t.Errorf("group = %+v", r.Groups[0])
-	}
-	postsBeforeUpdates(t, *e.events, 1)
 }
 
 func TestSyncDiscordFailureBlocksReset(t *testing.T) {
@@ -764,35 +679,31 @@ func TestReportJSONShape(t *testing.T) {
 	}
 }
 
-func TestSyncTagsClickUpAssignees(t *testing.T) {
+// Every ticket is tagged by its authors: a ticket of another team is no
+// different from one of ours.
+func TestSyncTagsAuthors(t *testing.T) {
 	e := newSyncEnv(t)
-	e.cfg.ClickUpUsers = map[string]string{"kim@x.io": "777"}
-	task := e.cu.tasks["IT-1"]
-	task.Assignees = []clickup.Assignee{{Name: "Kim", Email: "kim@x.io"}, {Name: "Lee", Email: "lee@x.io"}, {Email: "new@x.io"}}
-	e.cu.tasks["IT-1"] = task
-	e.gh.lose("dev", lostPR{1, "IT-1/a", "ann"}, lostPR{2, "IT-2/b", "ann"}, lostPR{3, "no-ticket", "ann"})
+	e.cfg.Users["bob"] = "222"
+	e.gh.lose("dev", lostPR{1, "IT-1/a", "ann"}, lostPR{2, "IT-2/b", "bob"}, lostPR{3, "no-ticket", "carol"})
 	e.gh.branches["stage"] = mainSHA
 
 	r, err := e.run()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range []string{"777", "111", "111"} { // IT-1's assignee, then PR openers
-		if got := e.dc.posts[i].ids; !reflect.DeepEqual(got, []string{want}) {
-			t.Errorf("post %d mentions = %v, want [%s]", i, got, want)
+	for i, want := range [][]string{{"111"}, {"222"}, nil} {
+		if got := e.dc.posts[i].ids; !reflect.DeepEqual(got, want) {
+			t.Errorf("post %d mentions = %v, want %v", i, got, want)
 		}
 	}
-	if got := r.Groups[0].Assignees; !reflect.DeepEqual(got, []string{"Kim", "Lee"}) {
-		t.Errorf("assignees = %v", got)
-	}
-	if !reflect.DeepEqual(r.Groups[0].People, []string{"ann"}) {
-		t.Errorf("people = %v", r.Groups[0].People)
+	if !strings.Contains(e.dc.posts[2].content, who("@carol")) {
+		t.Errorf("post 3 = %q", e.dc.posts[2].content)
 	}
 	raw, err := json.Marshal(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := string(raw); !strings.Contains(s, `"assignees":[]`) || strings.Contains(s, "null") || strings.Contains(s, "x.io") {
+	if s := string(raw); strings.Contains(s, "assignees") || strings.Contains(s, "clickup_found") || strings.Contains(s, "null") {
 		t.Errorf("JSON = %s", s)
 	}
 }

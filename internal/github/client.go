@@ -32,6 +32,9 @@ const (
 	maxAttempts  = 4
 	maxRetryWait = 60 * time.Second
 	maxErrorBody = 500 // bytes of a response body kept in an error message
+	// maxBody caps a response. A page of 100 pull requests carries their
+	// descriptions and repository objects, which runs to several MiB.
+	maxBody = 64 << 20
 )
 
 type Client struct {
@@ -222,6 +225,8 @@ func (c *Client) request(method, path, authorization string, body, out any) erro
 		resp, raw, err := c.send(method, path, authorization, payload)
 		var wait time.Duration
 		switch {
+		case errors.Is(err, errTooLarge):
+			return fmt.Errorf("github: %s %s: %w", method, path, err) // the same answer would come again
 		case err != nil:
 			wait = backoff
 		case resp.StatusCode >= 200 && resp.StatusCode <= 299:
@@ -278,12 +283,19 @@ func (c *Client) send(method, path, authorization string, payload []byte) (*http
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return nil, nil, err
 	}
+	if len(raw) > maxBody {
+		return nil, nil, errTooLarge
+	}
 	return resp, raw, nil
 }
+
+// errTooLarge is a body over maxBody: decoding a cut-off one would only
+// report "unexpected end of JSON input".
+var errTooLarge = fmt.Errorf("response larger than %d MiB", maxBody>>20)
 
 // retryAfter reads a Retry-After given in seconds, capped at maxRetryWait.
 func retryAfter(h http.Header) (time.Duration, bool) {

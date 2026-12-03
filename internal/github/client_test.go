@@ -57,6 +57,33 @@ func TestRetries502ThenSucceeds(t *testing.T) {
 	}
 }
 
+// A page of 100 pull requests with long descriptions is several MiB.
+func TestLargePageIsReadWhole(t *testing.T) {
+	body := strings.Repeat("x", 30<<10)
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var prs []string
+		for i := 1; i <= 100; i++ {
+			prs = append(prs, fmt.Sprintf(`{"number":%d,"body":%q,"head":{"ref":"b"},"base":{"ref":"dev"},"user":{"login":"u"}}`, i, body))
+		}
+		_, _ = w.Write([]byte("[" + strings.Join(prs, ",") + "]"))
+	})
+	prs, err := c.ClosedPullsByBase("o", "r", "dev", 1)
+	if err != nil || len(prs) != 100 {
+		t.Fatalf("got %d PRs, err = %v", len(prs), err)
+	}
+}
+
+// A body over the cap is an error that says so, not a cut-off JSON.
+func TestOversizedResponseFailsClearly(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"object":{"sha":"` + strings.Repeat("a", maxBody) + `"}}`))
+	})
+	_, _, err := c.BranchSHA("o", "r", "dev")
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("err = %v, want a size error", err)
+	}
+}
+
 func TestGivesUpAfterFourAttempts(t *testing.T) {
 	var n atomic.Int32
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
